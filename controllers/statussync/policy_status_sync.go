@@ -445,7 +445,8 @@ func (r *PolicyReconciler) getDetails(
 		}
 
 		detailLogger := reqLogger.WithValues("TemplateName", tName, "TemplateIdx", i)
-		templateDetails := mergeDetails(eventForPolicyMap[tName], existingDPTs, tName, detailLogger)
+		templateDetails := mergeDetails(eventForPolicyMap[tName], existingDPTs, tName,
+			instance.CreationTimestamp, detailLogger)
 
 		allDetails = append(allDetails, templateDetails)
 
@@ -453,6 +454,22 @@ func (r *PolicyReconciler) getDetails(
 	}
 
 	return allDetails, nil
+}
+
+// historyBeforePolicyCreation reports whether a carried-over status history entry
+// predates the current Policy object. Event-name nanosecond timestamps take precedence
+// over API-serialized LastTimestamp (second precision).
+func historyBeforePolicyCreation(event policiesv1.ComplianceHistory, policyCreated metav1.Time) bool {
+	if policyCreated.IsZero() {
+		return false
+	}
+
+	ts := event.LastTimestamp
+	if parsed, err := parseTimestampFromEventName(event.EventName); err == nil {
+		ts = parsed
+	}
+
+	return ts.Time.Before(policyCreated.Time)
 }
 
 // mergeDetails combines new compliance events with existing template status
@@ -463,8 +480,11 @@ func mergeDetails(
 	events []policiesv1.ComplianceHistory,
 	existingDPTs []*policiesv1.DetailsPerTemplate,
 	tName string,
+	policyCreated metav1.Time,
 	detailLogger logr.Logger,
 ) (details *policiesv1.DetailsPerTemplate) {
+	events = slices.Clone(events)
+
 	details = &policiesv1.DetailsPerTemplate{
 		TemplateMeta: metav1.ObjectMeta{
 			Name: tName,
@@ -484,6 +504,8 @@ func mergeDetails(
 	}
 
 	// Add old events if they were not found in cluster events or the template status
+	suppressedStaleCarryover := false
+
 	for _, oldEvent := range details.History {
 		found := false
 
@@ -496,6 +518,14 @@ func mergeDetails(
 		}
 
 		if !found {
+			// Only suppress status carryover from a prior Policy object (ACM-53315). Cluster
+			// and template events in `events` are current-reconcile evidence and are not filtered.
+			if !policyCreated.IsZero() && historyBeforePolicyCreation(oldEvent, policyCreated) {
+				suppressedStaleCarryover = true
+
+				continue
+			}
+
 			events = append(events, oldEvent)
 		}
 	}
@@ -546,8 +576,17 @@ func mergeDetails(
 	}
 
 	// set compliancy at different level
-	if len(details.History) > 0 {
+	switch {
+	case len(details.History) > 0:
 		details.ComplianceState = parseComplianceFromMessage(details.History[0].Message)
+	default:
+		if suppressedStaleCarryover {
+			// Stale status from a prior Policy generation was dropped and nothing newer exists yet.
+			details.ComplianceState = policiesv1.Pending
+		} else {
+			// Template has not reported on this reconcile; keep unset until it emits status.
+			details.ComplianceState = ""
+		}
 	}
 
 	return details
@@ -570,29 +609,35 @@ func (r *PolicyReconciler) updateStatuses(
 ) (err error) {
 	reqLogger := ctrl.LoggerFrom(ctx).WithValues("HubNamespace", r.ClusterNamespaceOnHub)
 
-	// one violation found in status of one template, set overall compliancy to NonCompliant
 	isCompliant := true
+	hasPending := false
+	hasUnreported := false
+	nonCompliant := false
 
-Loop:
 	for _, dpt := range instance.Status.Details {
 		switch dpt.ComplianceState {
 		case policiesv1.NonCompliant:
-			instance.Status.ComplianceState = policiesv1.NonCompliant
-			isCompliant = false
-
-			break Loop
+			nonCompliant = true
 		case policiesv1.Pending:
-			instance.Status.ComplianceState = policiesv1.Pending
+			hasPending = true
 			isCompliant = false
-		case policiesv1.Compliant: // Continue if the status is compliant, no need to update the compliance state
-			continue Loop
+		case policiesv1.Compliant:
+			continue
 		case "":
+			hasUnreported = true
 			isCompliant = false
 		}
 	}
 
-	// set to compliant only when all templates are compliant
-	if isCompliant {
+	switch {
+	case nonCompliant:
+		instance.Status.ComplianceState = policiesv1.NonCompliant
+	case hasUnreported:
+		// At least one template has not reported; overall status stays unset.
+		instance.Status.ComplianceState = ""
+	case hasPending:
+		instance.Status.ComplianceState = policiesv1.Pending
+	case isCompliant:
 		instance.Status.ComplianceState = policiesv1.Compliant
 	}
 

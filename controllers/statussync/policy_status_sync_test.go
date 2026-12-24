@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	depclient "github.com/stolostron/kubernetes-dependency-watches/client"
@@ -25,6 +26,118 @@ import (
 
 	"open-cluster-management.io/governance-policy-framework-addon/controllers/utils"
 )
+
+func TestMergeDetailsDropsPreCreationHistory(t *testing.T) {
+	policyCreated := metav1.Time{Time: time.Date(2026, 12, 9, 17, 13, 34, 0, time.UTC)}
+	staleCompliant := policiesv1.ComplianceHistory{
+		EventName:     "policy.stale",
+		LastTimestamp: metav1.Time{Time: time.Date(2026, 12, 9, 15, 56, 56, 0, time.UTC)},
+		Message:       "Compliant; notification - prometheusrules found",
+	}
+	existing := []*policiesv1.DetailsPerTemplate{
+		{
+			TemplateMeta:    metav1.ObjectMeta{Name: "rs-prom-rules-policy-config"},
+			ComplianceState: policiesv1.Compliant,
+			History:         []policiesv1.ComplianceHistory{staleCompliant},
+		},
+	}
+
+	details := mergeDetails(nil, existing, "rs-prom-rules-policy-config", policyCreated, logr.Discard())
+
+	if details.ComplianceState != policiesv1.Pending {
+		t.Fatalf("ComplianceState = %q, want Pending after stale history is dropped", details.ComplianceState)
+	}
+
+	if len(details.History) != 0 {
+		t.Fatalf("len(History) = %d, want 0", len(details.History))
+	}
+}
+
+func TestMergeDetailsEmptyWithoutStaleSuppression(t *testing.T) {
+	policyCreated := metav1.Time{Time: time.Date(2026, 12, 9, 17, 13, 34, 0, time.UTC)}
+
+	details := mergeDetails(nil, nil, "new-template", policyCreated, logr.Discard())
+
+	if details.ComplianceState != "" {
+		t.Fatalf("ComplianceState = %q, want empty before first template report", details.ComplianceState)
+	}
+}
+
+func TestMergeDetailsKeepsPostCreationEvents(t *testing.T) {
+	policyCreated := metav1.Time{Time: time.Date(2026, 12, 9, 17, 13, 34, 0, time.UTC)}
+	newViolation := policiesv1.ComplianceHistory{
+		EventName:     "policy.new.18efa20000000000",
+		LastTimestamp: metav1.Time{Time: time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)},
+		Message:       "NonCompliant; violation - prometheusrules not found",
+	}
+
+	details := mergeDetails(
+		[]policiesv1.ComplianceHistory{newViolation},
+		nil,
+		"rs-prom-rules-policy-config",
+		policyCreated,
+		logr.Discard(),
+	)
+
+	if details.ComplianceState != policiesv1.NonCompliant {
+		t.Fatalf("ComplianceState = %q, want NonCompliant", details.ComplianceState)
+	}
+
+	if len(details.History) != 1 || details.History[0].Message != newViolation.Message {
+		t.Fatalf("History = %+v, want single post-creation violation", details.History)
+	}
+}
+
+func TestMergeDetailsKeepsFreshTemplateEventsBeforePolicyCreation(t *testing.T) {
+	policyCreated := metav1.Time{Time: time.Date(2026, 12, 9, 17, 13, 34, 0, time.UTC)}
+	templateEvidence := policiesv1.ComplianceHistory{
+		EventName:     "policy.18efa1046b8edc58",
+		LastTimestamp: metav1.Time{Time: time.Date(2026, 12, 9, 15, 56, 56, 0, time.UTC)},
+		Message:       "Compliant; notification - prometheusrules found",
+	}
+
+	details := mergeDetails(
+		[]policiesv1.ComplianceHistory{templateEvidence},
+		nil,
+		"rs-prom-rules-policy-config",
+		policyCreated,
+		logr.Discard(),
+	)
+
+	if details.ComplianceState != policiesv1.Compliant {
+		t.Fatalf("ComplianceState = %q, want Compliant from current template evidence", details.ComplianceState)
+	}
+}
+
+func TestMergeDetailsUsesNewestPostCreationEvent(t *testing.T) {
+	policyCreated := metav1.Time{Time: time.Date(2026, 12, 9, 17, 13, 34, 0, time.UTC)}
+	events := []policiesv1.ComplianceHistory{
+		{
+			EventName:     "policy.old",
+			LastTimestamp: metav1.Time{Time: time.Date(2026, 12, 9, 15, 56, 56, 0, time.UTC)},
+			Message:       "Compliant; old cycle",
+		},
+		{
+			EventName:     "policy.new.18efa20000000001",
+			LastTimestamp: metav1.Time{Time: time.Date(2026, 12, 9, 19, 0, 0, 0, time.UTC)},
+			Message:       "Compliant; notification - resource found",
+		},
+	}
+
+	details := mergeDetails(events, nil, "template-a", policyCreated, logr.Discard())
+
+	if details.ComplianceState != policiesv1.Compliant {
+		t.Fatalf("ComplianceState = %q, want Compliant from newest event", details.ComplianceState)
+	}
+
+	if len(details.History) < 1 {
+		t.Fatalf("len(History) = 0, want at least one event")
+	}
+
+	if details.History[0].Message != events[1].Message {
+		t.Fatalf("History[0].Message = %q, want newest event %q", details.History[0].Message, events[1].Message)
+	}
+}
 
 func TestParseTimestampFromEventName(t *testing.T) {
 	output, err := parseTimestampFromEventName("event.17b80d88a995e12c")
@@ -209,6 +322,71 @@ func TestGetEventsInTemplate(t *testing.T) {
 
 			if tt.wantLen == 1 && events[0].Message != historyMsg {
 				t.Errorf("getEventsInTemplate() message = %q, want %q", events[0].Message, historyMsg)
+			}
+		})
+	}
+}
+
+func TestUpdateStatusesOverallWithMixedTemplates(t *testing.T) {
+	ctx := context.Background()
+	policyScheme := runtime.NewScheme()
+
+	if err := policiesv1.AddToScheme(policyScheme); err != nil {
+		t.Fatalf("failed to add Policy API to scheme: %v", err)
+	}
+
+	tests := []struct {
+		name      string
+		details   []*policiesv1.DetailsPerTemplate
+		wantState policiesv1.ComplianceState
+	}{
+		{
+			name: "compliant and unreported leaves overall unset",
+			details: []*policiesv1.DetailsPerTemplate{
+				{TemplateMeta: metav1.ObjectMeta{Name: "a"}, ComplianceState: policiesv1.Compliant},
+				{TemplateMeta: metav1.ObjectMeta{Name: "b"}, ComplianceState: ""},
+			},
+			wantState: "",
+		},
+		{
+			name: "only pending templates set overall pending",
+			details: []*policiesv1.DetailsPerTemplate{
+				{TemplateMeta: metav1.ObjectMeta{Name: "a"}, ComplianceState: policiesv1.Pending},
+			},
+			wantState: policiesv1.Pending,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			instance := &policiesv1.Policy{}
+			instance.Name = "root.policy"
+			instance.Namespace = "spoke-ns"
+			instance.Status.Details = tt.details
+			instance.Status.ComplianceState = "placeholder"
+			instance.ResourceVersion = "42"
+
+			stored := instance.DeepCopy()
+
+			reconciler := &PolicyReconciler{
+				ManagedClient: fake.NewClientBuilder().
+					WithScheme(policyScheme).
+					WithStatusSubresource(&policiesv1.Policy{}).
+					WithObjects(stored).
+					Build(),
+				HubClient:             fake.NewClientBuilder().WithScheme(policyScheme).Build(),
+				ManagedRecorder:       events.NewFakeRecorder(1),
+				ClusterNamespaceOnHub: "cluster-ns",
+				OnMulticlusterhub:     true,
+			}
+
+			err := reconciler.updateStatuses(ctx, instance, &policiesv1.Policy{}, policiesv1.PolicyStatus{})
+			if err != nil {
+				t.Fatalf("updateStatuses() error = %v", err)
+			}
+
+			if instance.Status.ComplianceState != tt.wantState {
+				t.Fatalf("overall ComplianceState = %q, want %q", instance.Status.ComplianceState, tt.wantState)
 			}
 		})
 	}
