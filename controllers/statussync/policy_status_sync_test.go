@@ -78,6 +78,27 @@ func TestMergeDetailsKeepsPostCreationEvents(t *testing.T) {
 	}
 }
 
+func TestMergeDetailsKeepsFreshTemplateEventsBeforePolicyCreation(t *testing.T) {
+	policyCreated := metav1.Time{Time: time.Date(2026, 12, 9, 17, 13, 34, 0, time.UTC)}
+	templateEvidence := policiesv1.ComplianceHistory{
+		EventName:     "policy.18efa1046b8edc58",
+		LastTimestamp: metav1.Time{Time: time.Date(2026, 12, 9, 15, 56, 56, 0, time.UTC)},
+		Message:       "Compliant; notification - prometheusrules found",
+	}
+
+	details := mergeDetails(
+		[]policiesv1.ComplianceHistory{templateEvidence},
+		nil,
+		"rs-prom-rules-policy-config",
+		policyCreated,
+		logr.Discard(),
+	)
+
+	if details.ComplianceState != policiesv1.Compliant {
+		t.Fatalf("ComplianceState = %q, want Compliant from current template evidence", details.ComplianceState)
+	}
+}
+
 func TestMergeDetailsUsesNewestPostCreationEvent(t *testing.T) {
 	policyCreated := metav1.Time{Time: time.Date(2026, 12, 9, 17, 13, 34, 0, time.UTC)}
 	events := []policiesv1.ComplianceHistory{
@@ -96,11 +117,15 @@ func TestMergeDetailsUsesNewestPostCreationEvent(t *testing.T) {
 	details := mergeDetails(events, nil, "template-a", policyCreated, logr.Discard())
 
 	if details.ComplianceState != policiesv1.Compliant {
-		t.Fatalf("ComplianceState = %q, want Compliant from post-creation event", details.ComplianceState)
+		t.Fatalf("ComplianceState = %q, want Compliant from newest event", details.ComplianceState)
 	}
 
-	if len(details.History) != 1 || details.History[0].EventName != events[1].EventName {
-		t.Fatalf("History = %+v, want only the post-creation event", details.History)
+	if len(details.History) < 1 {
+		t.Fatalf("len(History) = 0, want at least one event")
+	}
+
+	if details.History[0].Message != events[1].Message {
+		t.Fatalf("History[0].Message = %q, want newest event %q", details.History[0].Message, events[1].Message)
 	}
 }
 

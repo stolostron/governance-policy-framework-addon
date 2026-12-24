@@ -456,26 +456,20 @@ func (r *PolicyReconciler) getDetails(
 	return allDetails, nil
 }
 
-// complianceHistoryNotBefore drops history entries that occurred before the
-// current Policy instance was created. Entries exactly at creation time are kept.
-func complianceHistoryNotBefore(
-	history []policiesv1.ComplianceHistory, notBefore metav1.Time,
-) []policiesv1.ComplianceHistory {
-	if notBefore.IsZero() || len(history) == 0 {
-		return history
+// historyBeforePolicyCreation reports whether a carried-over status history entry
+// predates the current Policy object. Event-name nanosecond timestamps take precedence
+// over API-serialized LastTimestamp (second precision).
+func historyBeforePolicyCreation(event policiesv1.ComplianceHistory, policyCreated metav1.Time) bool {
+	if policyCreated.IsZero() {
+		return false
 	}
 
-	filtered := make([]policiesv1.ComplianceHistory, 0, len(history))
-
-	for _, event := range history {
-		if event.LastTimestamp.Time.Before(notBefore.Time) {
-			continue
-		}
-
-		filtered = append(filtered, event)
+	ts := event.LastTimestamp
+	if parsed, err := parseTimestampFromEventName(event.EventName); err == nil {
+		ts = parsed
 	}
 
-	return filtered
+	return ts.Time.Before(policyCreated.Time)
 }
 
 // mergeDetails combines new compliance events with existing template status
@@ -489,6 +483,8 @@ func mergeDetails(
 	policyCreated metav1.Time,
 	detailLogger logr.Logger,
 ) (details *policiesv1.DetailsPerTemplate) {
+	events = slices.Clone(events)
+
 	details = &policiesv1.DetailsPerTemplate{
 		TemplateMeta: metav1.ObjectMeta{
 			Name: tName,
@@ -520,13 +516,13 @@ func mergeDetails(
 		}
 
 		if !found {
-			if policyCreated.IsZero() || !oldEvent.LastTimestamp.Time.Before(policyCreated.Time) {
+			// Only suppress status carryover from a prior Policy object (ACM-53315). Cluster
+			// and template events in `events` are current-reconcile evidence and are not filtered.
+			if policyCreated.IsZero() || !historyBeforePolicyCreation(oldEvent, policyCreated) {
 				events = append(events, oldEvent)
 			}
 		}
 	}
-
-	events = complianceHistoryNotBefore(events, policyCreated)
 
 	// Use high precision timestamps on all of the events when possible
 	for i := range events {
