@@ -504,6 +504,8 @@ func mergeDetails(
 	}
 
 	// Add old events if they were not found in cluster events or the template status
+	suppressedStaleCarryover := false
+
 	for _, oldEvent := range details.History {
 		found := false
 
@@ -518,9 +520,13 @@ func mergeDetails(
 		if !found {
 			// Only suppress status carryover from a prior Policy object (ACM-53315). Cluster
 			// and template events in `events` are current-reconcile evidence and are not filtered.
-			if policyCreated.IsZero() || !historyBeforePolicyCreation(oldEvent, policyCreated) {
-				events = append(events, oldEvent)
+			if !policyCreated.IsZero() && historyBeforePolicyCreation(oldEvent, policyCreated) {
+				suppressedStaleCarryover = true
+
+				continue
 			}
+
+			events = append(events, oldEvent)
 		}
 	}
 
@@ -574,9 +580,13 @@ func mergeDetails(
 	case len(details.History) > 0:
 		details.ComplianceState = parseComplianceFromMessage(details.History[0].Message)
 	default:
-		// No history for this template on this reconcile (including after dropping pre-creation carryover).
-		// Leave compliance unset so overall policy status stays empty until every template reports.
-		details.ComplianceState = ""
+		if suppressedStaleCarryover {
+			// Stale status from a prior Policy generation was dropped and nothing newer exists yet.
+			details.ComplianceState = policiesv1.Pending
+		} else {
+			// Template has not reported on this reconcile; keep unset until it emits status.
+			details.ComplianceState = ""
+		}
 	}
 
 	return details
@@ -599,29 +609,35 @@ func (r *PolicyReconciler) updateStatuses(
 ) (err error) {
 	reqLogger := ctrl.LoggerFrom(ctx).WithValues("HubNamespace", r.ClusterNamespaceOnHub)
 
-	// one violation found in status of one template, set overall compliancy to NonCompliant
 	isCompliant := true
+	hasPending := false
+	hasUnreported := false
+	nonCompliant := false
 
-Loop:
 	for _, dpt := range instance.Status.Details {
 		switch dpt.ComplianceState {
 		case policiesv1.NonCompliant:
-			instance.Status.ComplianceState = policiesv1.NonCompliant
-			isCompliant = false
-
-			break Loop
+			nonCompliant = true
 		case policiesv1.Pending:
-			instance.Status.ComplianceState = policiesv1.Pending
+			hasPending = true
 			isCompliant = false
-		case policiesv1.Compliant: // Continue if the status is compliant, no need to update the compliance state
-			continue Loop
+		case policiesv1.Compliant:
+			continue
 		case "":
+			hasUnreported = true
 			isCompliant = false
 		}
 	}
 
-	// set to compliant only when all templates are compliant
-	if isCompliant {
+	switch {
+	case nonCompliant:
+		instance.Status.ComplianceState = policiesv1.NonCompliant
+	case hasUnreported:
+		// At least one template has not reported; overall status stays unset.
+		instance.Status.ComplianceState = ""
+	case hasPending:
+		instance.Status.ComplianceState = policiesv1.Pending
+	case isCompliant:
 		instance.Status.ComplianceState = policiesv1.Compliant
 	}
 

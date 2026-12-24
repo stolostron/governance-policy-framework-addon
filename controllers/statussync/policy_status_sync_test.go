@@ -44,12 +44,22 @@ func TestMergeDetailsDropsPreCreationHistory(t *testing.T) {
 
 	details := mergeDetails(nil, existing, "rs-prom-rules-policy-config", policyCreated, logr.Discard())
 
-	if details.ComplianceState != "" {
-		t.Fatalf("ComplianceState = %q, want empty after stale history is dropped", details.ComplianceState)
+	if details.ComplianceState != policiesv1.Pending {
+		t.Fatalf("ComplianceState = %q, want Pending after stale history is dropped", details.ComplianceState)
 	}
 
 	if len(details.History) != 0 {
 		t.Fatalf("len(History) = %d, want 0", len(details.History))
+	}
+}
+
+func TestMergeDetailsEmptyWithoutStaleSuppression(t *testing.T) {
+	policyCreated := metav1.Time{Time: time.Date(2026, 12, 9, 17, 13, 34, 0, time.UTC)}
+
+	details := mergeDetails(nil, nil, "new-template", policyCreated, logr.Discard())
+
+	if details.ComplianceState != "" {
+		t.Fatalf("ComplianceState = %q, want empty before first template report", details.ComplianceState)
 	}
 }
 
@@ -312,6 +322,71 @@ func TestGetEventsInTemplate(t *testing.T) {
 
 			if tt.wantLen == 1 && events[0].Message != historyMsg {
 				t.Errorf("getEventsInTemplate() message = %q, want %q", events[0].Message, historyMsg)
+			}
+		})
+	}
+}
+
+func TestUpdateStatusesOverallWithMixedTemplates(t *testing.T) {
+	ctx := context.Background()
+	policyScheme := runtime.NewScheme()
+
+	if err := policiesv1.AddToScheme(policyScheme); err != nil {
+		t.Fatalf("failed to add Policy API to scheme: %v", err)
+	}
+
+	tests := []struct {
+		name      string
+		details   []*policiesv1.DetailsPerTemplate
+		wantState policiesv1.ComplianceState
+	}{
+		{
+			name: "compliant and unreported leaves overall unset",
+			details: []*policiesv1.DetailsPerTemplate{
+				{TemplateMeta: metav1.ObjectMeta{Name: "a"}, ComplianceState: policiesv1.Compliant},
+				{TemplateMeta: metav1.ObjectMeta{Name: "b"}, ComplianceState: ""},
+			},
+			wantState: "",
+		},
+		{
+			name: "only pending templates set overall pending",
+			details: []*policiesv1.DetailsPerTemplate{
+				{TemplateMeta: metav1.ObjectMeta{Name: "a"}, ComplianceState: policiesv1.Pending},
+			},
+			wantState: policiesv1.Pending,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			instance := &policiesv1.Policy{}
+			instance.Name = "root.policy"
+			instance.Namespace = "spoke-ns"
+			instance.Status.Details = tt.details
+			instance.Status.ComplianceState = "placeholder"
+			instance.ResourceVersion = "42"
+
+			stored := instance.DeepCopy()
+
+			reconciler := &PolicyReconciler{
+				ManagedClient: fake.NewClientBuilder().
+					WithScheme(policyScheme).
+					WithStatusSubresource(&policiesv1.Policy{}).
+					WithObjects(stored).
+					Build(),
+				HubClient:             fake.NewClientBuilder().WithScheme(policyScheme).Build(),
+				ManagedRecorder:       events.NewFakeRecorder(1),
+				ClusterNamespaceOnHub: "cluster-ns",
+				OnMulticlusterhub:     true,
+			}
+
+			err := reconciler.updateStatuses(ctx, instance, &policiesv1.Policy{}, policiesv1.PolicyStatus{})
+			if err != nil {
+				t.Fatalf("updateStatuses() error = %v", err)
+			}
+
+			if instance.Status.ComplianceState != tt.wantState {
+				t.Fatalf("overall ComplianceState = %q, want %q", instance.Status.ComplianceState, tt.wantState)
 			}
 		})
 	}
