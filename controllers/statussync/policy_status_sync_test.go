@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	depclient "github.com/stolostron/kubernetes-dependency-watches/client"
@@ -25,6 +26,83 @@ import (
 
 	"open-cluster-management.io/governance-policy-framework-addon/controllers/utils"
 )
+
+func TestMergeDetailsDropsPreCreationHistory(t *testing.T) {
+	policyCreated := metav1.Time{Time: time.Date(2026, 12, 9, 17, 13, 34, 0, time.UTC)}
+	staleCompliant := policiesv1.ComplianceHistory{
+		EventName:     "policy.stale",
+		LastTimestamp: metav1.Time{Time: time.Date(2026, 12, 9, 15, 56, 56, 0, time.UTC)},
+		Message:       "Compliant; notification - prometheusrules found",
+	}
+	existing := []*policiesv1.DetailsPerTemplate{
+		{
+			TemplateMeta:    metav1.ObjectMeta{Name: "rs-prom-rules-policy-config"},
+			ComplianceState: policiesv1.Compliant,
+			History:         []policiesv1.ComplianceHistory{staleCompliant},
+		},
+	}
+
+	details := mergeDetails(nil, existing, "rs-prom-rules-policy-config", policyCreated, logr.Discard())
+
+	if details.ComplianceState != policiesv1.Pending {
+		t.Fatalf("ComplianceState = %q, want Pending", details.ComplianceState)
+	}
+
+	if len(details.History) != 0 {
+		t.Fatalf("len(History) = %d, want 0", len(details.History))
+	}
+}
+
+func TestMergeDetailsKeepsPostCreationEvents(t *testing.T) {
+	policyCreated := metav1.Time{Time: time.Date(2026, 12, 9, 17, 13, 34, 0, time.UTC)}
+	newViolation := policiesv1.ComplianceHistory{
+		EventName:     "policy.new.18efa20000000000",
+		LastTimestamp: metav1.Time{Time: time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)},
+		Message:       "NonCompliant; violation - prometheusrules not found",
+	}
+
+	details := mergeDetails(
+		[]policiesv1.ComplianceHistory{newViolation},
+		nil,
+		"rs-prom-rules-policy-config",
+		policyCreated,
+		logr.Discard(),
+	)
+
+	if details.ComplianceState != policiesv1.NonCompliant {
+		t.Fatalf("ComplianceState = %q, want NonCompliant", details.ComplianceState)
+	}
+
+	if len(details.History) != 1 || details.History[0].Message != newViolation.Message {
+		t.Fatalf("History = %+v, want single post-creation violation", details.History)
+	}
+}
+
+func TestMergeDetailsUsesNewestPostCreationEvent(t *testing.T) {
+	policyCreated := metav1.Time{Time: time.Date(2026, 12, 9, 17, 13, 34, 0, time.UTC)}
+	events := []policiesv1.ComplianceHistory{
+		{
+			EventName:     "policy.old",
+			LastTimestamp: metav1.Time{Time: time.Date(2026, 12, 9, 15, 56, 56, 0, time.UTC)},
+			Message:       "Compliant; old cycle",
+		},
+		{
+			EventName:     "policy.new.18efa20000000001",
+			LastTimestamp: metav1.Time{Time: time.Date(2026, 12, 9, 19, 0, 0, 0, time.UTC)},
+			Message:       "Compliant; notification - resource found",
+		},
+	}
+
+	details := mergeDetails(events, nil, "template-a", policyCreated, logr.Discard())
+
+	if details.ComplianceState != policiesv1.Compliant {
+		t.Fatalf("ComplianceState = %q, want Compliant from post-creation event", details.ComplianceState)
+	}
+
+	if len(details.History) != 1 || details.History[0].EventName != events[1].EventName {
+		t.Fatalf("History = %+v, want only the post-creation event", details.History)
+	}
+}
 
 func TestParseTimestampFromEventName(t *testing.T) {
 	output, err := parseTimestampFromEventName("event.17b80d88a995e12c")

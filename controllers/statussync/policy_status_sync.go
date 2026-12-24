@@ -445,7 +445,8 @@ func (r *PolicyReconciler) getDetails(
 		}
 
 		detailLogger := reqLogger.WithValues("TemplateName", tName, "TemplateIdx", i)
-		templateDetails := mergeDetails(eventForPolicyMap[tName], existingDPTs, tName, detailLogger)
+		templateDetails := mergeDetails(eventForPolicyMap[tName], existingDPTs, tName,
+			instance.CreationTimestamp, detailLogger)
 
 		allDetails = append(allDetails, templateDetails)
 
@@ -453,6 +454,28 @@ func (r *PolicyReconciler) getDetails(
 	}
 
 	return allDetails, nil
+}
+
+// complianceHistoryNotBefore drops history entries that occurred before the
+// current Policy instance was created. Entries exactly at creation time are kept.
+func complianceHistoryNotBefore(
+	history []policiesv1.ComplianceHistory, notBefore metav1.Time,
+) []policiesv1.ComplianceHistory {
+	if notBefore.IsZero() || len(history) == 0 {
+		return history
+	}
+
+	filtered := make([]policiesv1.ComplianceHistory, 0, len(history))
+
+	for _, event := range history {
+		if event.LastTimestamp.Time.Before(notBefore.Time) {
+			continue
+		}
+
+		filtered = append(filtered, event)
+	}
+
+	return filtered
 }
 
 // mergeDetails combines new compliance events with existing template status
@@ -463,6 +486,7 @@ func mergeDetails(
 	events []policiesv1.ComplianceHistory,
 	existingDPTs []*policiesv1.DetailsPerTemplate,
 	tName string,
+	policyCreated metav1.Time,
 	detailLogger logr.Logger,
 ) (details *policiesv1.DetailsPerTemplate) {
 	details = &policiesv1.DetailsPerTemplate{
@@ -496,9 +520,13 @@ func mergeDetails(
 		}
 
 		if !found {
-			events = append(events, oldEvent)
+			if policyCreated.IsZero() || !oldEvent.LastTimestamp.Time.Before(policyCreated.Time) {
+				events = append(events, oldEvent)
+			}
 		}
 	}
+
+	events = complianceHistoryNotBefore(events, policyCreated)
 
 	// Use high precision timestamps on all of the events when possible
 	for i := range events {
@@ -546,8 +574,12 @@ func mergeDetails(
 	}
 
 	// set compliancy at different level
-	if len(details.History) > 0 {
+	switch {
+	case len(details.History) > 0:
 		details.ComplianceState = parseComplianceFromMessage(details.History[0].Message)
+	default:
+		// No current evidence for this template on this Policy instance (e.g. after hub replacement).
+		details.ComplianceState = policiesv1.Pending
 	}
 
 	return details
