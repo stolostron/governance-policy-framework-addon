@@ -44,8 +44,8 @@ func TestMergeDetailsDropsPreCreationHistory(t *testing.T) {
 
 	details := mergeDetails(nil, existing, "rs-prom-rules-policy-config", policyCreated, logr.Discard())
 
-	if details.ComplianceState != policiesv1.Pending {
-		t.Fatalf("ComplianceState = %q, want Pending", details.ComplianceState)
+	if details.ComplianceState != "" {
+		t.Fatalf("ComplianceState = %q, want empty after stale history is dropped", details.ComplianceState)
 	}
 
 	if len(details.History) != 0 {

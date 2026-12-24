@@ -574,8 +574,9 @@ func mergeDetails(
 	case len(details.History) > 0:
 		details.ComplianceState = parseComplianceFromMessage(details.History[0].Message)
 	default:
-		// No current evidence for this template on this Policy instance (e.g. after hub replacement).
-		details.ComplianceState = policiesv1.Pending
+		// No history for this template on this reconcile (including after dropping pre-creation carryover).
+		// Leave compliance unset so overall policy status stays empty until every template reports.
+		details.ComplianceState = ""
 	}
 
 	return details
